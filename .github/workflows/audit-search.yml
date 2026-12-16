@@ -1,51 +1,112 @@
 name: Audit search
 
-# Two ways this runs, mirroring the two ways the desktop app's scheduled
-# search can be triggered:
-#   1. Automatically, every day, at the time below.
-#   2. Manually, any time, by tapping "Run workflow" here on GitHub's
-#      website or in the GitHub mobile app — this is what lets you
-#      trigger a check from your phone without your laptop at all.
+# Two ways this runs:
+#   1. Automatically, once a day, soon after 7am UK time (see below).
+#   2. Manually, any time, from "Run workflow" on GitHub's website (the
+#      form with the boxes only appears on the website, not in GitHub's
+#      mobile app, but the website works in your phone's browser).
 "on":
   schedule:
-    # Cron times on GitHub Actions are always UTC, and GitHub does not
-    # shift them for UK daylight saving — this runs at 7:00am UK time in
-    # winter (GMT) and 8:00am UK time in summer (BST). If you want it
-    # closer to 7am year-round, change the hour by 1 around the March/
-    # October clock changes. The exact minute (07) is deliberately not a
-    # round number — GitHub Actions gets a lot of traffic right on the
-    # hour, so a few minutes past it tends to run closer to on time.
-    - cron: "7 7 * * *"
+    # GitHub often starts scheduled runs hours late when it's busy, so a
+    # single daily slot drifted to random times of day. Instead GitHub is
+    # asked every hour, and the "Decide whether to run" step below lets
+    # only the first one at or after 7am UK time actually search; every
+    # other hourly check stops after a few seconds. Manual runs always run.
+    - cron: "7 * * * *"
+      timezone: "Europe/London"
   workflow_dispatch:
+    # The form shown by "Run workflow" on GitHub's website. Every box only
+    # affects that one run; leave a box blank (or on "Profile default") to
+    # use the profile's saved setting from settings.json.
     inputs:
       radius_miles:
-        description: "Radius in miles (leave as 30, or change for just this one run)"
+        description: "Radius in miles"
         required: false
         default: "30"
         type: string
+      keywords:
+        description: "Search keywords (blank = profile's saved keywords)"
+        required: false
+        default: ""
+        type: string
+      min_salary:
+        description: "Minimum salary, e.g. 90000 or 90k (blank = profile's, 'any' = no minimum)"
+        required: false
+        default: ""
+        type: string
+      max_salary:
+        description: "Maximum salary, e.g. 150k (blank = profile's, 'any' = no maximum)"
+        required: false
+        default: ""
+        type: string
+      must_mention_audit:
+        description: "Must mention audit"
+        required: false
+        default: "Profile default"
+        type: choice
+        options: ["Profile default", "Yes", "No"]
+      must_mention_general_practice:
+        description: "Must mention general practice"
+        required: false
+        default: "Profile default"
+        type: choice
+        options: ["Profile default", "Yes", "No"]
+      must_mention_ri:
+        description: "Must mention RI"
+        required: false
+        default: "Profile default"
+        type: choice
+        options: ["Profile default", "Yes", "No"]
+
+# Only one copy of this search at a time. If several delayed hourly checks
+# arrive together they queue up, so a later one sees the earlier one's
+# "already ran today" marker instead of searching twice.
+concurrency:
+  group: audit-search
+  cancel-in-progress: false
 
 permissions:
-  contents: write  # needed to commit the updated tracking/summary files back
+  contents: write  # needed to save results back to this repository
 
 jobs:
   run-audit-search:
     runs-on: ubuntu-latest
     steps:
       - name: Check out this repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Decide whether to run
+        id: gate
+        run: |
+          today=$(TZ=Europe/London date +%Y-%m-%d)
+          hour=$(TZ=Europe/London date +%-H)
+          marker="last_scheduled_run__audit.txt"
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Manual run: going ahead."; echo "run=yes" >> "$GITHUB_OUTPUT"
+          elif [ "$hour" -lt 7 ]; then
+            echo "Before 7am UK time: skipping."; echo "run=no" >> "$GITHUB_OUTPUT"
+          elif [ "$(cat "$marker" 2>/dev/null)" = "$today" ]; then
+            echo "Today's scheduled search already ran: skipping."; echo "run=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "First scheduled check at or after 7am today: running."; echo "run=yes" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        if: steps.gate.outputs.run == 'yes'
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Install Python dependencies
+        if: steps.gate.outputs.run == 'yes'
         run: pip install -r requirements.txt
 
       - name: Install the browser needed for JavaScript-rendered sites
+        if: steps.gate.outputs.run == 'yes'
         run: playwright install --with-deps chromium
 
       - name: Run the Audit search
+        if: steps.gate.outputs.run == 'yes'
         env:
           REED_API_KEY: ${{ secrets.REED_API_KEY }}
           ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
@@ -53,12 +114,34 @@ jobs:
           JOOBLE_API_KEY: ${{ secrets.JOOBLE_API_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           RADIUS_OVERRIDE_MILES: ${{ github.event.inputs.radius_miles }}
+          KEYWORDS_OVERRIDE: ${{ github.event.inputs.keywords }}
+          MIN_SALARY_OVERRIDE: ${{ github.event.inputs.min_salary }}
+          MAX_SALARY_OVERRIDE: ${{ github.event.inputs.max_salary }}
+          REQUIRE_AUDIT_OVERRIDE: ${{ github.event.inputs.must_mention_audit }}
+          REQUIRE_GP_OVERRIDE: ${{ github.event.inputs.must_mention_general_practice }}
+          REQUIRE_RI_OVERRIDE: ${{ github.event.inputs.must_mention_ri }}
         run: python scheduled_search.py "Audit"
 
       - name: Save the results back to this repository
+        if: steps.gate.outputs.run == 'yes'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add seen_jobs__audit.json geocode_cache.json search_history.json summaries/ docs/ 2>/dev/null || true
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            TZ=Europe/London date +%Y-%m-%d > last_scheduled_run__audit.txt
+            git add last_scheduled_run__audit.txt
+          fi
+          git add "seen_jobs__audit.json" geocode_cache.json search_history.json summaries/ docs/ 2>/dev/null || true
           git diff --cached --quiet || git commit -m "Audit search: $(date -u +'%Y-%m-%d %H:%M UTC')"
-          git push
+          # If the other search saved its results while this one was running,
+          # GitHub rejects a plain push. Pull their changes in first, then push
+          # again, retrying a few times before giving up.
+          for attempt in 1 2 3 4; do
+            if git pull --rebase --autostash -X theirs origin main && git push; then
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            sleep $((attempt * 3))
+          done
+          echo "Could not save results after several attempts"
+          exit 1
