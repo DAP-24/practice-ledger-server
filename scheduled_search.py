@@ -44,7 +44,104 @@ SUMMARIES_DIR = BASE_DIR / "summaries"
 DOCS_DIR = BASE_DIR / "docs"
 
 
-def generate_results_html(results, profile_name, generated_at):
+CHOICE_YES = {"yes", "y", "true", "on"}
+CHOICE_NO = {"no", "n", "false", "off"}
+
+
+def parse_salary(text):
+    """Turns what someone might type into the Run workflow form into a
+    whole number of pounds: "90000", "90,000", "£90k" and "90K" all give
+    90000. Returns None if it can't be read."""
+    t = text.strip().lower().replace("£", "").replace(",", "").replace(" ", "")
+    multiplier = 1
+    if t.endswith("k"):
+        multiplier, t = 1000, t[:-1]
+    try:
+        value = float(t)
+    except ValueError:
+        return None
+    return int(round(value * multiplier)) if value > 0 else None
+
+
+def apply_run_overrides(params, env):
+    """One-off settings typed into GitHub's "Run workflow" form. Each one
+    changes this single run only; settings.json is never touched, so the
+    next run (scheduled or manual) goes back to the profile's saved values.
+    A scheduled run never sets any of these, so it always uses the profile
+    exactly as saved. Blank, or "Profile default", means "use the profile".
+
+    Returns a plain-English list of what actually differs from the profile,
+    shown in the run log, the summary file, the results page and the
+    notification, so a one-off run is never mistaken for the normal one."""
+    applied = []
+    get = lambda name: (env.get(name) or "").strip()
+
+    radius = get("RADIUS_OVERRIDE_MILES")
+    if radius:
+        try:
+            value = int(radius)
+            if value <= 0:
+                raise ValueError
+            if value != params.get("radius_miles"):
+                applied.append(f"radius {value} miles (profile: {params.get('radius_miles')})")
+            params["radius_miles"] = value
+        except ValueError:
+            print(f"Ignoring invalid radius {radius!r} (expected a whole number of miles); using the profile's saved radius.")
+
+    keywords = get("KEYWORDS_OVERRIDE")
+    if keywords and keywords != params.get("keywords"):
+        applied.append(f'keywords "{keywords}" (profile: "{params.get("keywords", "")}")')
+        params["keywords"] = keywords
+
+    def fmt(v):
+        return f"£{v:,}" if v else "any"
+
+    new_salary = {}
+    for key, env_name, label in (("min_salary", "MIN_SALARY_OVERRIDE", "minimum salary"),
+                                 ("max_salary", "MAX_SALARY_OVERRIDE", "maximum salary")):
+        raw = get(env_name)
+        if not raw:
+            continue
+        if raw.lower() in ("any", "none", "0"):
+            new_salary[key] = None
+            continue
+        value = parse_salary(raw)
+        if value is None:
+            print(f"Ignoring invalid {label} {raw!r} (try something like 90000 or 90k); using the profile's saved value.")
+        else:
+            new_salary[key] = value
+
+    lo = new_salary.get("min_salary", params.get("min_salary"))
+    hi = new_salary.get("max_salary", params.get("max_salary"))
+    if lo and hi and lo > hi:
+        print(f"Ignoring salary settings: minimum {fmt(lo)} is above maximum {fmt(hi)}; using the profile's saved salary range.")
+    else:
+        for key, label in (("min_salary", "minimum salary"), ("max_salary", "maximum salary")):
+            if key in new_salary and new_salary[key] != params.get(key):
+                applied.append(f"{label} {fmt(new_salary[key])} (profile: {fmt(params.get(key))})")
+                params[key] = new_salary[key]
+
+    for key, env_name, label in (("require_audit", "REQUIRE_AUDIT_OVERRIDE", "must mention audit"),
+                                 ("require_general_practice", "REQUIRE_GP_OVERRIDE", "must mention general practice"),
+                                 ("require_ri", "REQUIRE_RI_OVERRIDE", "must mention RI")):
+        raw = get(env_name).lower()
+        if not raw or raw.startswith("profile"):
+            continue
+        if raw in CHOICE_YES:
+            value = True
+        elif raw in CHOICE_NO:
+            value = False
+        else:
+            print(f"Ignoring {label} setting {raw!r} (expected Yes, No or Profile default).")
+            continue
+        if value != bool(params.get(key)):
+            applied.append(f"{label}: {'yes' if value else 'no'} (profile: {'yes' if params.get(key) else 'no'})")
+        params[key] = value
+
+    return applied
+
+
+def generate_results_html(results, profile_name, generated_at, overrides=None):
     """A simple, read-only static HTML page listing results — for GitHub
     Pages, viewable from any browser including your phone, with no
     server or dashboard needed (GitHub just serves this file as-is). Not
@@ -96,6 +193,13 @@ def generate_results_html(results, profile_name, generated_at):
           <td data-label="Source">{esc(r.get('source'))}</td>
         </tr>""")
 
+    oneoff_html = ""
+    if overrides:
+        items = "".join(f"<li>{esc(o)}</li>" for o in overrides)
+        oneoff_html = ('<div class="oneoff"><strong>One-off search.</strong> This page shows a manual run with '
+                       'different settings from the saved profile. The next scheduled run goes back to normal.'
+                       f'<ul>{items}</ul></div>')
+
     table_body = "\n".join(rows) if rows else '<tr><td colspan="7">No matching roles right now.</td></tr>'
 
     return f"""<!DOCTYPE html>
@@ -116,6 +220,8 @@ def generate_results_html(results, profile_name, generated_at):
   .tag {{ display: inline-block; font-size: 11px; border: 1px solid #c9bfa8; border-radius: 3px; padding: 1px 6px; margin-right: 4px; color: #6b6258; }}
   .tag.new {{ background: #2f5d3a; color: #fff; border-color: #2f5d3a; }}
   .tag.warn {{ color: #a33; border-color: #a33; }}
+  .oneoff {{ background: #fff4d6; border: 1px solid #d9b44a; border-radius: 6px; padding: 10px 12px; margin-bottom: 16px; font-size: 14px; }}
+  .oneoff ul {{ margin: 6px 0 0 18px; padding: 0; }}
   @media (max-width: 600px) {{
     table, thead, tbody, th, td, tr {{ display: block; }}
     thead {{ display: none; }}
@@ -129,6 +235,7 @@ def generate_results_html(results, profile_name, generated_at):
   <h1>Practice Ledger — {esc(profile_name)}</h1>
   <p class="meta">Last updated: {esc(generated_at)} &middot; {len(sorted_results)} matching role(s) &middot;
      read-only (see the repository's README to change search settings)</p>
+  {oneoff_html}
   <table>
     <thead><tr><th>Role</th><th>Employer</th><th>Location</th><th>Distance</th><th>Salary</th><th>Fit</th><th>Source</th></tr></thead>
     <tbody>{table_body}</tbody>
@@ -138,13 +245,17 @@ def generate_results_html(results, profile_name, generated_at):
 """
 
 
-def format_summary(results, new_count, site_status, params, profile_name=None):
+def format_summary(results, new_count, site_status, params, profile_name=None, overrides=None):
     lines = []
     now_str = datetime.now().strftime("%A %d %B %Y, %H:%M")
     label = f" ({profile_name})" if profile_name else ""
     lines.append(f"Practice Ledger{label} — scheduled check: {now_str}")
     lines.append(f"Search: \"{params.get('keywords', '')}\"")
     lines.append(f"Total matches: {len(results)}  |  New since last run: {new_count}")
+    if overrides:
+        lines.append("ONE-OFF RUN with settings different from the saved profile:")
+        for o in overrides:
+            lines.append(f"  - {o}")
     lines.append("")
 
     if new_count == 0:
@@ -185,10 +296,10 @@ def format_summary(results, new_count, site_status, params, profile_name=None):
     return "\n".join(lines)
 
 
-def build_notification_message(results, new_count, profile_name=None):
+def build_notification_message(results, new_count, profile_name=None, one_off=False):
     """A short, phone-notification-friendly summary — distinct from the
     full text-file summary, which is too long for a push notification."""
-    label = f" ({profile_name})" if profile_name else ""
+    label = f" ({profile_name}{', one-off' if one_off else ''})" if profile_name else (" (one-off)" if one_off else "")
     title = f"Practice Ledger{label}: {new_count} new match{'es' if new_count != 1 else ''}"
     new_results = [r for r in results if r.get("is_new")]
     lines = []
@@ -235,17 +346,9 @@ def main():
     # home postcode, never a one-off "search from" location.
     params.pop("search_from_override", None)
 
-    # One-off radius override, only ever present when manually triggered
-    # from GitHub's "Run workflow" button with a value typed in — see the
-    # workflow file's workflow_dispatch inputs. A scheduled (automatic)
-    # run never sets this, so it silently does nothing then, leaving the
-    # profile's own saved radius_miles exactly as committed in settings.json.
-    radius_override = os.environ.get("RADIUS_OVERRIDE_MILES", "").strip()
-    if radius_override:
-        try:
-            params["radius_miles"] = int(radius_override)
-        except ValueError:
-            print(f"Ignoring invalid radius override {radius_override!r} (expected a whole number of miles) — using the profile's saved radius instead.")
+    overrides = apply_run_overrides(params, os.environ)
+    for o in overrides:
+        print(f"One-off setting for this run: {o}")
 
     if not settings.get("reed_api_key"):
         print("No Reed API key saved. Add one in the app's Settings first.")
@@ -274,7 +377,7 @@ def main():
         filename = f"{file_prefix}_{datetime.now().strftime('%Y-%m-%d_%H%M%S')}_{counter}.txt"
         summary_path = SUMMARIES_DIR / filename
         counter += 1
-    summary_path.write_text(format_summary(results, new_count, site_status, params, profile_name), encoding="utf-8")
+    summary_path.write_text(format_summary(results, new_count, site_status, params, profile_name, overrides), encoding="utf-8")
 
     # Also update this profile's results page, if GitHub Pages is set up
     # (see the README) — overwrites the same file each run, so it always
@@ -283,7 +386,7 @@ def main():
     page_name = core.PROFILE_NAME_SAFE_RE.sub("-", profile_name.strip().lower()).strip("-") if profile_name else "results"
     page_path = DOCS_DIR / f"{page_name}.html"
     generated_at = datetime.now().strftime("%A %d %B %Y, %H:%M")
-    page_path.write_text(generate_results_html(results, profile_name or "Search", generated_at), encoding="utf-8")
+    page_path.write_text(generate_results_html(results, profile_name or "Search", generated_at, overrides), encoding="utf-8")
 
     print(f"Done. {new_count} new match(es) out of {len(results)} total.")
     print(f"Summary written to: {summary_path}")
@@ -291,7 +394,7 @@ def main():
 
     topic = settings.get("ntfy_topic")
     if topic and new_count > 0:
-        notif_title, notif_body = build_notification_message(results, new_count, profile_name)
+        notif_title, notif_body = build_notification_message(results, new_count, profile_name, one_off=bool(overrides))
         sent = core.send_ntfy_notification(topic, notif_title, notif_body)
         print("Push notification sent." if sent else "Push notification failed to send (summary file was still written normally).")
     elif topic and settings.get("notify_on_zero_results", True):
@@ -300,7 +403,7 @@ def main():
         # ran today, rather than it having silently failed to fire at
         # all (which otherwise looks identical to "ran, found nothing").
         now_str = datetime.now().strftime("%H:%M")
-        label = f" ({profile_name})" if profile_name else ""
+        label = f" ({profile_name}{', one-off' if overrides else ''})" if profile_name else ""
         sent = core.send_ntfy_notification(
             topic, f"Practice Ledger{label}: checked, nothing new",
             f"Ran at {now_str} — no new matches since last time. {len(results)} role(s) still match your filters overall.",
