@@ -113,19 +113,40 @@ same kind of message you'd see running the script locally (e.g. "No Reed
 API key saved" means that Secret wasn't set correctly).
 
 **That's it — once this works, both searches will now also run
-automatically every day** (around 7am UK time, adjusting slightly for
-daylight saving — see the comments inside the workflow files if you want
-to change the time), with no further action needed from you.
+automatically once a day**, soon after 7am UK time, all year round.
+
+GitHub often starts scheduled runs hours late, so rather than one daily
+slot, each search is checked every hour. Only the first check at or after
+7am UK time actually searches; the rest stop within seconds (they show in
+the Actions tab as quick green runs with most steps skipped, which is
+normal). Each search records the day it last ran in
+`last_scheduled_run__audit.txt` / `last_scheduled_run__general_practice.txt`.
+Manual runs always run and don't affect the daily one.
 
 ## Running a check from your phone
 
-1. Install the free **GitHub Mobile** app (search your phone's app
-   store), and sign in with the same account.
-2. Open your repository → **Actions**.
-3. Tap **"Audit search"** or **"General Practice search"**.
-3. Tap **Run workflow**.
+**Quick run with your saved settings:** in the free **GitHub Mobile** app,
+open your repository → **Actions** → **Audit search** or **General
+Practice search** → **Run workflow**.
 
-That's the whole thing — no laptop involved.
+**Run with different settings, just once:** the app doesn't show the form
+for this, so use GitHub's website in your phone's browser (or on a
+computer) instead: repository → **Actions** → pick the search → **Run
+workflow**. A form appears:
+
+| Box | What it does |
+|---|---|
+| Radius in miles | Distance from home for this run |
+| Search keywords | Replaces the profile's keywords |
+| Minimum / Maximum salary | e.g. `90000` or `90k`; `any` removes a saved limit |
+| Must mention audit / general practice / RI | Yes, No, or Profile default |
+
+Blank boxes and "Profile default" use the profile's saved settings.
+Nothing you type here is saved: the next run, scheduled or manual, goes
+back to the profile. A run that used different settings is labelled
+"one-off" in its notification, its summary file and at the top of its
+results page, so you can't confuse it with the normal daily search. Its
+results replace that search's results page until the next run.
 
 ## Changing your search settings later
 
