@@ -1342,5 +1342,13 @@
     "new_count": 0,
     "scheduled": true,
     "profile": "General Practice"
+  },
+  {
+    "timestamp": "2026-12-24T11:24:37.993195+00:00",
+    "keywords": "accounting practice audit director",
+    "count": 1,
+    "new_count": 0,
+    "scheduled": true,
+    "profile": "Audit"
   }
 ]
